@@ -1,3 +1,381 @@
+#!/usr/bin/env python3
+"""
+zerotrust2wg — 用 Cloudflare Zero Trust (WARP Teams) 的 Team Token 注册设备，
+导出可直接使用的 WireGuard 配置。
+
+用法:
+    python3 zerotrust2wg.py <team_token>     # 直接传 token
+    python3 zerotrust2wg.py --clip           # 从剪贴板读 token (macOS pbpaste)
+
+注意: Team enrollment JWT 有效期较短；拿到后应立即注册。以 JWT 的 exp 为准。
+
+输出文件（脚本同目录 out/ 下）:
+    warp-account.json     账户完整信息（device id、license、reserved 等，妥善保存）
+    warp-wireguard.conf   标准 WireGuard 配置
+    warp-surge.txt        Surge 配置片段（含 client-id）
+    warp-singbox.json     sing-box wireguard outbound
+"""
+
+import base64
+import datetime
+import json
+import uuid
+import ipaddress
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from secure_io import ensure_private_dir, secure_write, secure_write_json
+
+API = "https://api.cloudflareclient.com/v0a2158/reg"
+DNS = "162.159.36.1, 2606:4700:4700::1111"
+HEADERS_BASE = {
+    "User-Agent": "okhttp/3.12.1",
+    "CF-Client-Version": "a-6.10-2158",
+    "Content-Type": "application/json",
+}
+
+
+def gen_keypair():
+    """用系统 openssl 生成 X25519 密钥对（macOS 自带）。"""
+    pem = subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "x25519"],
+        capture_output=True, check=True).stdout
+    priv_der = subprocess.run(
+        ["openssl", "pkey", "-outform", "DER"],
+        input=pem, capture_output=True, check=True).stdout
+    pub_der = subprocess.run(
+        ["openssl", "pkey", "-pubout", "-outform", "DER"],
+        input=pem, capture_output=True, check=True).stdout
+    # PKCS8/X25519 的 DER 尾部 32 字节即原始密钥
+    return (base64.b64encode(priv_der[-32:]).decode(),
+            base64.b64encode(pub_der[-32:]).decode())
+
+
+def clean_token(raw):
+    """兼容网页工具复制出的 'token=xxx' / '?token=xxx' / 带 URL 形式。"""
+    t = raw.strip().strip('"').strip("'")
+    for prefix in ("?token=", "token="):
+        if t.startswith(prefix):
+            t = t[len(prefix):]
+    return t
+
+
+def api_request(method, path, headers, body=None):
+    req = urllib.request.Request(
+        f"https://api.cloudflareclient.com/v0a2158{path}",
+        data=json.dumps(body).encode() if body is not None else None,
+        headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def register(pub_key, token):
+    """注册设备；Team Token 通过 Cf-Access-Jwt-Assertion 头生效。"""
+    install_id = uuid.uuid4().hex
+    body = {
+        "key": pub_key,
+        "install_id": install_id,
+        "fcm_token": "",
+        "tos": datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z"),
+        "model": "PC",
+        "serial_number": install_id,
+        "locale": "zh_CN",
+    }
+    headers = dict(HEADERS_BASE)
+    if token:
+        headers["Cf-Access-Jwt-Assertion"] = token
+
+    last_err = None
+    created = None
+    for attempt in range(3):  # 仅对明确的注册限流响应重试，绝不因 GET 失败重复 POST
+        try:
+            created = api_request("POST", "/reg", headers, body)
+            break
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")
+            if "1015" in detail and attempt < 2:
+                last_err = f"HTTP {e.code}: {detail}"
+                print(f"  被限流(error 1015)，10 秒后重试 ({attempt + 1}/3) ...")
+                time.sleep(10)
+                continue
+            raise TeamTokenError(e.code, detail) from None
+        except urllib.error.URLError as e:
+            raise SystemExit(f"\n网络错误: {e.reason}")
+    if created is None:
+        raise TeamTokenError(0, last_err or "unknown")
+    if not isinstance(created, dict):
+        raise TeamTokenError(0, "注册 POST 响应不是 JSON 对象，拒绝继续")
+
+    device_id, device_token = created.get("id"), created.get("token")
+    if not device_id or not device_token:
+        raise TeamTokenError(0, "注册响应缺少设备 id/token，拒绝继续生成节点")
+    # POST 成功后只 GET 一次；GET 失败绝不能重新 POST，否则会重复创建设备。
+    try:
+        current = api_request("GET", f"/reg/{device_id}", {
+            **HEADERS_BASE, "Authorization": f"Bearer {device_token}"})
+    except Exception as exc:
+        raise TeamTokenError(0, f"设备已创建 ({device_id})，但回读状态失败；请勿重复注册。原因: {exc}") from None
+    if not isinstance(current, dict):
+        raise TeamTokenError(0, "设备 GET 回读响应不是 JSON 对象，拒绝生成配置")
+
+    # GET 是设备状态回读，但部分历史 API 响应会省略注册阶段返回的字段。
+    # 递归合并：GET 中有实际值时优先；GET 缺失/空值时保留 POST 的值。
+    # 对列表采用非空 GET 优先，避免空 peers/addresses 覆盖 POST 中的有效数据。
+    def merge_nonempty(post_data, get_data):
+        merged = dict(post_data)
+        for key, value in get_data.items():
+            previous = merged.get(key)
+            if isinstance(previous, dict) and isinstance(value, dict):
+                merged[key] = merge_nonempty(previous, value)
+            elif isinstance(value, dict):
+                if value:
+                    merged[key] = value
+            elif isinstance(value, list):
+                if value:
+                    merged[key] = value
+            elif value not in (None, ""):
+                merged[key] = value
+        return merged
+
+    merged = merge_nonempty(created, current)
+    merged["id"] = device_id
+    merged["token"] = device_token
+
+    # 只报告字段路径，不打印响应值，避免泄露设备 token、密钥或账户信息。
+    def has_path(obj, path):
+        cur = obj
+        for part in path.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return False
+            cur = cur[part]
+        return cur not in (None, "", {}, [])
+
+    required_paths = ("tunnel_type", "key_type")
+    missing = [path for path in required_paths if not has_path(merged, path)]
+    if missing:
+        print("  [诊断] POST/GET 合并后仍缺少字段: " + ", ".join(missing))
+        print("  [诊断] 顶层字段名: " + ", ".join(sorted(merged.keys())))
+        cfg = merged.get("config")
+        if isinstance(cfg, dict):
+            print("  [诊断] config 字段名: " + ", ".join(sorted(cfg.keys())))
+
+    return merged
+
+
+def delete_device(device_id, device_token):
+    """删除误注册的 free 设备，避免在账户里留垃圾。"""
+    try:
+        api_request("DELETE", f"/reg/{device_id}", {
+            **HEADERS_BASE, "Authorization": f"Bearer {device_token}"})
+        print(f"  已自动删除误注册的 free 设备 {device_id}")
+    except Exception:
+        print(f"  （自动清理失败，可忽略）")
+
+
+class TeamTokenError(Exception):
+    def __init__(self, code, detail):
+        self.code = code
+        self.detail = detail
+
+
+def pick_addresses(resp):
+    addr = ((resp.get("config") or {}).get("interface") or {}).get("addresses") or {}
+    v4, v6 = addr.get("v4"), addr.get("v6")
+    if not v4:  # 兼容旧版响应的顶层结构
+        for item in resp.get("addresses", []):
+            v4 = v4 or item.get("v4")
+            v6 = v6 or item.get("v6")
+    if not v4:
+        raise ValueError("API 响应缺少隧道 IPv4 地址；不生成不完整配置")
+    try:
+        ipaddress.ip_interface(v4 if "/" in v4 else f"{v4}/32")
+        if v6:
+            ipaddress.ip_interface(v6 if "/" in v6 else f"{v6}/128")
+    except ValueError as exc:
+        raise ValueError(f"API 返回的隧道地址格式无效: {exc}") from exc
+    return v4.split("/")[0], v6.split("/")[0] if v6 else ""
+
+
+def pick_peer(resp):
+    peers = ((resp.get("config") or {}).get("peers")
+             or resp.get("peers") or [])
+    if not peers:
+        raise ValueError("API 响应缺少 WireGuard peer；拒绝使用默认公钥")
+    peer = peers[0]
+    public_key = peer.get("public_key")
+    endpoint = (peer.get("endpoint") or {}).get("host")
+    if not public_key or not endpoint:
+        raise ValueError("API 响应缺少 Peer PublicKey 或 Endpoint")
+    try:
+        if len(base64.b64decode(public_key, validate=True)) != 32:
+            raise ValueError("Peer 公钥长度不是 32 字节")
+    except Exception as exc:
+        raise ValueError(f"Peer 公钥无效: {exc}") from exc
+    # host 必须是 host:port；避免生成端口 0 或隐式猜测端口。
+    try:
+        host, port = endpoint.rsplit(":", 1)
+        if not host or not port.isdigit() or not (1 <= int(port) <= 65535):
+            raise ValueError
+    except ValueError:
+        raise ValueError(f"API 返回的 Endpoint 无效: {endpoint!r}")
+    return public_key, endpoint
+
+
+def validate_team_or_cleanup(resp):
+    """确认注册到的是 Zero Trust team；若是 free(未生效)则自动删设备并退出。"""
+    acct = resp.get("account") or {}
+    if not isinstance(acct, dict):
+        acct = {}
+    acct_type = acct.get("account_type", "")
+    if "team" in acct_type.lower():
+        return acct
+    print("\n[!] 注册结果不是 Zero Trust team 账户。"
+          "\n    请检查 Access enrollment JWT、组织登录状态及设备注册策略。")
+    if resp.get("id") and resp.get("token"):
+        delete_device(resp["id"], resp["token"])
+    raise SystemExit("请重新获取 token 后立刻运行。")
+
+
+def generate_wireguard_qr(out):
+    """为当前 WireGuard 配置生成 Shadowrocket 可扫描的二维码。"""
+    conf = out / "warp-wireguard.conf"
+    if not conf.exists():
+        raise SystemExit("未找到 out/warp-wireguard.conf，无法生成二维码。")
+    text = conf.read_text()
+    # 兼容本功能加入前生成的旧配置：把账户里保存的 client-id 写为
+    # Shadowrocket 需要的 Reserved 字段，再编码二维码。
+    if "\nReserved =" not in text:
+        account_file = out / "warp-account.json"
+        if account_file.exists():
+            reserved = json.loads(account_file.read_text()).get("reserved") or []
+            if reserved:
+                text = text.replace(
+                    "PersistentKeepalive = 25\n",
+                    "PersistentKeepalive = 25\nReserved = " +
+                    ", ".join(str(b) for b in reserved) + "\n")
+                secure_write(conf, text)
+    try:
+        import qrcode
+    except ImportError:
+        raise SystemExit("缺少二维码组件。请执行: python3 -m pip install -r requirements.txt")
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,
+                       box_size=10, border=4)
+    qr.add_data(text)
+    qr.make(fit=True)
+    qr_path = out / "warp-wireguard-qr.png"
+    qr.make_image(fill_color="black", back_color="white").save(qr_path)
+    try:
+        qr_path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def write_outputs(resp, priv, pub):
+    """把注册结果写成 4 个配置文件（供 zerotrust2wg / zt_login 共用）。"""
+    if not isinstance(resp, dict):
+        raise ValueError("API 注册响应不是 JSON 对象，拒绝生成配置")
+    if resp.get("tunnel_type") != "wireguard":
+        raise ValueError(f"设备当前 tunnel_type={resp.get('tunnel_type')!r}，未确认 WireGuard")
+    if resp.get("key_type") != "curve25519":
+        raise ValueError(f"设备当前 key_type={resp.get('key_type')!r}，未确认 X25519 注册密钥")
+    acct = resp.get("account") or {}
+    if not isinstance(acct, dict):
+        acct = {}
+    acct_type = acct.get("account_type", "")
+
+    v4, v6 = pick_addresses(resp)
+    peer_pub, endpoint = pick_peer(resp)
+    cid = (resp.get("config") or {}).get("client_id")
+    try:
+        reserved = list(base64.b64decode(cid, validate=True)) if cid else []
+    except Exception as exc:
+        raise ValueError(f"API 返回的 client_id 无效: {exc}") from exc
+    reserved_slash = "/".join(str(b) for b in reserved)
+
+    out = Path(__file__).resolve().parent / "out"
+    ensure_private_dir(out)
+
+    secure_write_json(out / "warp-account.json", {
+        "device_id": resp.get("id"),
+        "device_token": resp.get("token"),
+        "account_id": acct.get("id"),
+        "account_type": acct_type,
+        "license": acct.get("license"),
+        "private_key": priv,
+        "public_key": pub,
+        "addresses": {"v4": v4, "v6": v6},
+        "peer_public_key": peer_pub,
+        "endpoint": endpoint,
+        "reserved": reserved,
+        "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    })
+
+    lines = [
+        "[Interface]",
+        f"PrivateKey = {priv}",
+        f"Address = {v4}/32" + (f", {v6}/128" if v6 else ""),
+        f"DNS = {DNS}",
+        "MTU = 1280",
+        "",
+        "[Peer]",
+        f"PublicKey = {peer_pub}",
+        "AllowedIPs = 0.0.0.0/0, ::/0",
+        f"Endpoint = {endpoint}",
+        "PersistentKeepalive = 25",
+        f"Reserved = {', '.join(str(b) for b in reserved)}",
+        "",
+        "# Cloudflare WARP 需要 Reserved/client-id；请使用支持该字段的客户端。",
+    ]
+    secure_write(out / "warp-wireguard.conf", "\n".join(lines) + "\n")
+
+    surge = [
+        "[Proxy]",
+        "WARP = wireguard, section-name=Cloudflare, test-url=http://cp.cloudflare.com/generate_204",
+        "",
+        "[WireGuard Cloudflare]",
+        f"private-key = {priv}",
+        f"self-ip = {v4}",
+    ]
+    if v6:
+        surge.append(f"self-ip-v6 = {v6}")
+    surge += [
+        f"dns-server = {DNS}",
+        "mtu = 1280",
+        f"peer = (public-key = {peer_pub}, allowed-ips = \"0.0.0.0/0, ::/0\", "
+        f"endpoint = {endpoint}, client-id = {reserved_slash})",
+    ]
+    secure_write(out / "warp-surge.txt", "\n".join(surge) + "\n")
+
+    host, port = endpoint.rsplit(":", 1)
+    singbox = {
+        "type": "wireguard",
+        "tag": "warp-out",
+        "server": host,
+        "server_port": int(port),
+        "local_address": [f"{v4}/32"] + ([f"{v6}/128"] if v6 else []),
+        "private_key": priv,
+        "peer_public_key": peer_pub,
+        "reserved": reserved,
+        "mtu": 1280,
+    }
+    secure_write_json(out / "warp-singbox.json", singbox)
+
+    generate_wireguard_qr(out)
+
+    print(f"""
+Zero Trust 注册成功 ✔  配置已写入 {out}/
+
+  设备 ID:    {resp.get('id')}
+  账户类型:   {acct_type}
+  IPv4/IPv6:  {v4} / {v6}
+  Endpoint:   {endpoint}
+  Reserved:   {reserved_slash}
+
 文件说明:
   warp-wireguard.conf  标准 WireGuard 配置（官方客户端不认 reserved 字段）
   warp-surge.txt       Surge 片段，含 client-id，直接粘贴即用
