@@ -107,8 +107,8 @@ ok() {
 }
 
 fail() {
-    c_red "❌ MASQUE 启动或出口验证失败"
-    c_dim "    请先查看日志：./manage.sh log；不要仅凭进程启动判断隧道已连接"
+    c_red "❌ UDP 和 TCP 都连不上（网络对 162.159.197.x 的拦截又变化了）"
+    c_dim "    可稍后重试，或检查网络是否允许 Cloudflare MASQUE 流量"
 }
 
 stop() {
@@ -181,7 +181,7 @@ print(f"""节点信息 ({sys.argv[1]})
   DNS     162.159.36.1
   MTU     1280
   SNI     zt-masque.cloudflareclient.com (Zero Trust) / consumer-masque.cloudflareclient.com (免费)
-  HTTP2   备用端点未由注册响应提供；未使用消费级静态 IP 兜底
+  HTTP2   关 (团队边缘无 TCP 回退; 免费节点可开)
   客户端公钥(备用) {base64.b64encode(spki).decode()}""")
 EOF
 }

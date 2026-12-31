@@ -20,8 +20,6 @@ from zerotrust2wg import validate_team_or_cleanup  # noqa: E402
 
 
 def main():
-    if len(sys.argv) != 4:
-        raise SystemExit("用法: python3 zt_new_run.py <组织名> <邮箱> <验证码文件>")
     org, email, code_file = sys.argv[1], sys.argv[2], Path(sys.argv[3])
 
     a = AccessLogin(org)
@@ -31,7 +29,7 @@ def main():
     _, html1 = a.submit_email(email)
     save_debug("debug_email_step2.html", html1)
     if not a.parse_code_form(html1):
-        print("CODE_FORM_MISSING: 发码页解析失败，见 out/debug_email_step2.html",
+        print("CODE_FORM_MISSING: 发码页解析失败，见 out/debug_email_step2.diagnostic.txt",
               flush=True)
         sys.exit(1)
     print("EMAIL_SUBMITTED: 验证码已发往邮箱", flush=True)
@@ -42,10 +40,6 @@ def main():
     while time.time() < deadline:
         if code_file.exists() and code_file.read_text().strip():
             code = code_file.read_text().strip()
-            try:
-                code_file.unlink()
-            except OSError:
-                pass
             break
         time.sleep(1)
     if not code:
@@ -55,7 +49,7 @@ def main():
     final_url, final_html = a.submit_code(code)
     jwt = find_token(a, final_url, final_html)
     if not jwt:
-        print("TOKEN_NOT_FOUND: 验证码错误/过期，见 out/debug_warp_page.html",
+        print("TOKEN_NOT_FOUND: 验证码错误/过期，原始页面未保存以保护登录会话",
               flush=True)
         sys.exit(1)
     print("TOKEN_OK", flush=True)

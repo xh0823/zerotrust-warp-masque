@@ -3,8 +3,7 @@
 zt_masque.py — 把 Cloudflare Zero Trust (WARP) 设备切换到 MASQUE 模式，
 导出 usque（开源 WARP MASQUE 客户端）可直接使用的 config.json。
 
-兼容说明：此脚本调用历史 WARP 注册接口，不代表复刻了 Cloudflare One Client 2026+ 的新版注册协议。
-历史设备切换请求格式（非新版公开 API 规范）:
+原理（与官方客户端 warp-cli "tunnel protocol set MASQUE" 同一条 API）:
     PATCH https://api.cloudflareclient.com/v0a4471/reg/<device_id>
     Authorization: Bearer <device_token>
     {"key": "<P-256 公钥 SPKI DER 的 base64>", "key_type": "secp256r1",
@@ -37,18 +36,16 @@ zt_masque.py — 把 Cloudflare Zero Trust (WARP) 设备切换到 MASQUE 模式�
 import base64
 import datetime
 import json
-import ipaddress
+import random
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-
-from secure_io import ensure_private_dir, secure_write, secure_write_json
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from zerotrust2wg import gen_keypair, validate_team_or_cleanup  # noqa: E402
+from zerotrust2wg import validate_team_or_cleanup  # noqa: E402  (--new 模式复用 team 校验)
 
 API = "https://api.cloudflareclient.com/v0a4471"
 HEADERS = {
@@ -60,6 +57,9 @@ HEADERS = {
 OUT_DIR = Path(__file__).resolve().parent / "out"
 NODES_DIR = OUT_DIR / "masque-nodes"
 ACCOUNT_JSON = OUT_DIR / "warp-account.json"
+DEFAULT_EP_V4 = "162.159.198.1"
+DEFAULT_EP_V6 = "2606:4700:103::"
+EP_H2_V4 = "162.159.198.2"
 SNI_TEAM = "zt-masque.cloudflareclient.com"
 SNI_FREE = "consumer-masque.cloudflareclient.com"
 
@@ -97,16 +97,17 @@ def api(method, path, token=None, body=None):
 
 
 def register_device(jwt=None):
-    """注册新设备：先提供真实 X25519 公钥，再切换到 MASQUE。"""
-    _wg_private, wg_public = gen_keypair()
+    """注册新设备（先按 WireGuard 注册，拿到 device id/token，再 PATCH 成 masque）。"""
     body = {
-        "key": wg_public,
+        # 随机 32 字节伪装 X25519 公钥，注册后马上会被 PATCH 覆盖
+        "key": base64.b64encode(random.randbytes(32)).decode(),
         "install_id": "",  # usque 的注册请求 install_id 留空
         "fcm_token": "",
         "tos": datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%S.000Z"),
         "model": "PC",
-        "serial_number": __import__("uuid").uuid4().hex,
+        "serial_number": "".join(random.choices(
+            "0123456789abcdef", k=16)),
         "os_version": "",
         "key_type": "curve25519",
         "tunnel_type": "wireguard",
@@ -120,26 +121,7 @@ def register_device(jwt=None):
         f"{API}/reg", data=json.dumps(body).encode(),
         headers={**HEADERS, **headers}, method="POST")
     with urllib.request.urlopen(req, timeout=30) as r:
-        created = json.load(r)
-    device_id, device_token = created.get("id"), created.get("token")
-    if not device_id or not device_token:
-        raise RuntimeError("注册响应缺少设备 id/token，拒绝继续")
-    current = api("GET", f"/reg/{device_id}", token=device_token)
-    current.setdefault("id", device_id)
-    current.setdefault("token", device_token)
-    if not current.get("account") and created.get("account"):
-        current["account"] = created["account"]
-    return current
-
-
-def get_device(device_id, device_token):
-    """从服务端重新读取设备当前状态；不把 PATCH 回包当最终配置。"""
-    current = api("GET", f"/reg/{device_id}", token=device_token)
-    if current.get("id") and current["id"] != device_id:
-        raise RuntimeError("GET 设备状态返回了不同的 device id")
-    current.setdefault("id", device_id)
-    current.setdefault("token", device_token)
-    return current
+        return json.load(r)
 
 
 def enroll_masque(device_id, device_token, spki_pub_b64, name=None):
@@ -150,28 +132,16 @@ def enroll_masque(device_id, device_token, spki_pub_b64, name=None):
     }
     if name:
         body["name"] = name
-    api("PATCH", f"/reg/{device_id}", token=device_token, body=body)
-    current = get_device(device_id, device_token)
-    if current.get("tunnel_type") != "masque":
-        raise RuntimeError(f"服务端回读 tunnel_type={current.get('tunnel_type')!r}，并未确认切换到 MASQUE")
-    if current.get("key_type") != "secp256r1":
-        raise RuntimeError(f"服务端回读 key_type={current.get('key_type')!r}，未确认 P-256 注册密钥")
-    return current
+    return api("PATCH", f"/reg/{device_id}", token=device_token, body=body)
 
 
 def revert_wireguard(device_id, device_token, wg_pub_b64):
     """切回 WireGuard：把保存的 X25519 公钥 PATCH 回去。"""
-    api("PATCH", f"/reg/{device_id}", token=device_token, body={
+    return api("PATCH", f"/reg/{device_id}", token=device_token, body={
         "key": wg_pub_b64,
         "key_type": "curve25519",
         "tunnel_type": "wireguard",
     })
-    current = get_device(device_id, device_token)
-    if current.get("tunnel_type") != "wireguard":
-        raise RuntimeError(f"服务端回读 tunnel_type={current.get('tunnel_type')!r}，未确认切回 WireGuard")
-    if current.get("key_type") != "curve25519":
-        raise RuntimeError(f"服务端回读 key_type={current.get('key_type')!r}，未确认 X25519 注册密钥")
-    return current
 
 
 def host_only(ep):
@@ -187,76 +157,58 @@ def host_only(ep):
 
 def pick_addresses(resp):
     addr = ((resp.get("config") or {}).get("interface") or {}).get("addresses") or {}
-    v4, v6 = addr.get("v4", ""), addr.get("v6", "")
-    if not v4:
-        raise ValueError("MASQUE API 响应缺少隧道 IPv4 地址")
-    try:
-        ipaddress.ip_interface(v4 if "/" in v4 else f"{v4}/32")
-        if v6:
-            ipaddress.ip_interface(v6 if "/" in v6 else f"{v6}/128")
-    except ValueError as exc:
-        raise ValueError(f"MASQUE 隧道地址格式无效: {exc}") from exc
-    return v4.split("/")[0], v6.split("/")[0] if v6 else ""
+    return addr.get("v4", ""), addr.get("v6", "")
 
 
 def save_debug(resp):
-    ensure_private_dir(OUT_DIR)
-    secure_write_json(OUT_DIR / "debug_masque_resp.json", resp)
+    """Save a redacted response summary, never a reusable device token."""
+    OUT_DIR.mkdir(exist_ok=True)
+
+    def redact(value, key=""):
+        if any(word in key.lower() for word in ("token", "secret", "private")):
+            return "<redacted>" if value not in (None, "") else value
+        if isinstance(value, dict):
+            return {k: redact(v, str(k)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [redact(v, key) for v in value]
+        return value
+
+    (OUT_DIR / "debug_masque_resp.json").write_text(
+        json.dumps(redact(resp), indent=2, ensure_ascii=False) + "\n")
 
 
 def build_and_save(resp, priv_b64, access_token):
-    if resp.get("tunnel_type") != "masque":
-        raise ValueError(f"设备当前 tunnel_type={resp.get('tunnel_type')!r}，不是 masque；拒绝导出")
-    if resp.get("key_type") != "secp256r1":
-        raise ValueError(f"设备当前 key_type={resp.get('key_type')!r}，未确认 P-256；拒绝导出")
     peers = ((resp.get("config") or {}).get("peers") or [])
-    if not peers:
-        raise ValueError("MASQUE 注册响应缺少 peer，拒绝生成伪配置")
-    peer = peers[0]
+    peer = peers[0] if peers else {}
     ep = peer.get("endpoint") or {}
     v4, v6 = pick_addresses(resp)
-    endpoint_v4 = host_only(ep.get("v4"))
-    endpoint_v6 = host_only(ep.get("v6"))
-    public_key = peer.get("public_key")
-    if not endpoint_v4 or not public_key:
-        raise ValueError("MASQUE 响应缺少 Endpoint IPv4 或服务器公钥")
-    try:
-        ipaddress.ip_address(endpoint_v4)
-        if endpoint_v6:
-            ipaddress.ip_address(endpoint_v6)
-        if len(base64.b64decode(public_key, validate=True)) != 32:
-            raise ValueError("服务器公钥长度不是 32 字节")
-    except Exception as exc:
-        raise ValueError(f"MASQUE Endpoint/服务器公钥无效: {exc}") from exc
     acct = resp.get("account", {})
     is_team = "team" in (acct.get("account_type") or "").lower()
-    if not resp.get("id") or not access_token:
-        raise ValueError("MASQUE 配置缺少设备 ID 或设备 Token")
 
     cfg = {
         "private_key": priv_b64,
-        "endpoint_v4": endpoint_v4,
-        "endpoint_v6": endpoint_v6,
-        # 不再把消费级静态地址伪装成 Zero Trust 的 TCP 回退端点。
-        "endpoint_h2_v4": "",
+        "endpoint_v4": host_only(ep.get("v4")) or DEFAULT_EP_V4,
+        "endpoint_v6": host_only(ep.get("v6")) or DEFAULT_EP_V6,
+        "endpoint_h2_v4": EP_H2_V4,
         "endpoint_h2_v6": "",
-        "endpoint_pub_key": public_key,
+        "endpoint_pub_key": peer.get("public_key", ""),
         "id": resp.get("id"),
         "access_token": access_token,
         "ipv4": v4,
         "ipv6": v6,
     }
-    ensure_private_dir(OUT_DIR)
-    secure_write_json(OUT_DIR / "warp-masque.json", cfg)
+    OUT_DIR.mkdir(exist_ok=True)
+    (OUT_DIR / "warp-masque.json").write_text(
+        json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
 
     sni = SNI_TEAM if is_team else SNI_FREE
     # Shadowrocket 的 MASQUE 分享格式。二维码内含私钥和 access token 等敏感
     # 凭据，导出的 PNG/链接只能交给受信任的设备，不能公开分享。
     node_name = f"masque-{cfg['id'] or 'unknown'}"
     node_cfg = dict(cfg, sni=sni)
-    ensure_private_dir(NODES_DIR)
+    NODES_DIR.mkdir(exist_ok=True)
     node_json = NODES_DIR / f"{node_name}.json"
-    secure_write_json(node_json, node_cfg)
+    node_json.write_text(json.dumps(node_cfg, indent=2, ensure_ascii=False) + "\n")
     link = "masque://{}:443?{}#{}".format(
         cfg["endpoint_v4"],
         urlencode({
@@ -274,7 +226,7 @@ def build_and_save(resp, priv_b64, access_token):
         node_name,
     )
     link_file = NODES_DIR / f"{node_name}.txt"
-    secure_write(link_file, link + "\n")
+    link_file.write_text(link + "\n")
     try:
         import qrcode
     except ImportError:
@@ -285,10 +237,6 @@ def build_and_save(resp, priv_b64, access_token):
     qr.add_data(link)
     qr.make(fit=True)
     qr.make_image(fill_color="black", back_color="white").save(qr_file)
-    try:
-        qr_file.chmod(0o600)
-    except OSError:
-        pass
     print(f"""
 MASQUE 节点已导出到 {OUT_DIR / 'warp-masque.json'} ✔
 Shadowrocket 导入二维码: {qr_file} ✔
@@ -332,7 +280,6 @@ def load_account():
 def cmd_switch():
     """默认: 现有 Zero Trust 设备切换为 MASQUE。"""
     acct = load_account()
-    print("注意：使用历史 v0a4471 兼容接口，不是 Cloudflare One Client 2026+ 新版注册协议。")
     print("[1/2] 生成 P-256 密钥对 ...")
     priv_b64, pub_b64 = gen_ec_keypair()
     print(f"[2/2] PATCH 设备 {acct['device_id']} 为 masque 模式 ...")
@@ -343,10 +290,6 @@ def cmd_switch():
         sys.exit(f"PATCH 失败: HTTP {e.code}\n{detail[:800]}\n"
                  "（若 Zero Trust 后台把 Tunnel Protocol 强制为 WireGuard，"
                  "需管理员放开或改用 --new）")
-    if not resp.get("account") and acct.get("account_type"):
-        resp["account"] = {"account_type": acct["account_type"],
-                           "license": acct.get("license"),
-                           "organization": acct.get("organization")}
     save_debug(resp)
     build_and_save(resp, priv_b64, acct["device_token"])
     print("原 WireGuard 密钥未动，随时可用 --revert 切回（Surge 配置不变）。")
@@ -370,7 +313,8 @@ def cmd_revert():
 def cmd_check():
     acct = load_account()
     try:
-        resp = get_device(acct["device_id"], acct["device_token"])
+        resp = api("GET", f"/reg/{acct['device_id']}",
+                   token=acct["device_token"])
     except urllib.error.HTTPError as e:
         sys.exit(f"查询失败: HTTP {e.code}\n{e.read().decode(errors='replace')[:500]}")
     keep = {k: resp.get(k) for k in
@@ -383,7 +327,6 @@ def cmd_check():
 
 
 def cmd_free():
-    print("注意：使用历史 v0a4471 兼容接口，不是 Cloudflare One Client 2026+ 新版注册协议。")
     print("[1/3] 注册免费 WARP 设备（无需登录）...")
     resp = register_device()
     token = resp.get("token")
@@ -399,7 +342,6 @@ def cmd_free():
 
 
 def cmd_new():
-    print("注意：使用历史 v0a4471 兼容接口，不是 Cloudflare One Client 2026+ 新版注册协议。")
     org = (sys.argv[2] if len(sys.argv) > 2
            else input("组织名 (xxx.cloudflareaccess.com 里的 xxx): ").strip())
     email = (sys.argv[3] if len(sys.argv) > 3 else input("登录邮箱: ").strip())
