@@ -250,14 +250,39 @@ def generate_wireguard_qr(out):
         out / "warp-wireguard-qr.png")
 
 
+def _safe_shape(value, prefix="", depth=0):
+    """返回不含值的响应结构摘要，供错误诊断使用。"""
+    paths = []
+    if depth > 5:
+        return paths
+    if isinstance(value, dict):
+        for key, item in value.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            paths.append(path)
+            if isinstance(item, (dict, list)):
+                paths.extend(_safe_shape(item, path, depth + 1))
+    elif isinstance(value, list) and value:
+        paths.extend(_safe_shape(value[0], prefix + "[0]", depth + 1))
+    return paths
+
+
+def _write_private(path, content):
+    path.write_text(content)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
 def write_outputs(resp, priv, pub):
-    """只在服务器明确返回完整 WireGuard 配置时导出文件。"""
+    """按 v0a2158 WireGuard 注册接口导出；以实际配置字段验证完整性。
+
+    该旧版注册端点本身就是 WireGuard 注册接口，响应不保证包含
+    tunnel_type/key_type 顶层字段。不能把缺少这两个可选回显字段误判为注册失败。
+    真正必须存在的是服务端分配地址、Peer 公钥和 Endpoint。
+    """
     if not isinstance(resp, dict):
         raise ValueError("注册响应不是 JSON 对象，拒绝导出")
-    if resp.get("tunnel_type") != "wireguard":
-        raise ValueError(f"服务器未确认 WireGuard（tunnel_type={resp.get('tunnel_type')!r}）")
-    if resp.get("key_type") != "curve25519":
-        raise ValueError(f"服务器未确认 Curve25519（key_type={resp.get('key_type')!r}）")
     acct = resp.get("account") or {}
     if not isinstance(acct, dict):
         raise ValueError("注册响应 account 字段格式异常")
@@ -265,16 +290,27 @@ def write_outputs(resp, priv, pub):
 
     v4, v6 = pick_addresses(resp)
     if not v4:
-        raise ValueError("服务器未返回 WARP IPv4 地址，拒绝导出")
-    peer_pub, endpoint = pick_peer(resp)
-    cid = (resp.get("config") or {}).get("client_id")
-    reserved = list(base64.b64decode(cid)) if cid else []
+        raise ValueError("服务器未返回 WARP IPv4 地址，拒绝导出；响应字段路径: " +
+                         ", ".join(_safe_shape(resp)[:100]))
+    try:
+        peer_pub, endpoint = pick_peer(resp)
+    except ValueError as e:
+        raise ValueError(str(e) + "；响应字段路径: " +
+                         ", ".join(_safe_shape(resp)[:100])) from None
+    config = resp.get("config") if isinstance(resp.get("config"), dict) else {}
+    cid = config.get("client_id")
+    try:
+        reserved = list(base64.b64decode(cid, validate=True)) if cid else []
+    except Exception:
+        raise ValueError("服务器返回的 config.client_id 不是有效 Base64，拒绝导出") from None
+    if cid and len(reserved) not in (3, 4):
+        raise ValueError(f"服务器返回的 client_id 长度异常（{len(reserved)} 字节），拒绝导出")
     reserved_slash = "/".join(str(b) for b in reserved)
 
     out = Path(__file__).resolve().parent / "out"
     out.mkdir(exist_ok=True)
 
-    (out / "warp-account.json").write_text(json.dumps({
+    _write_private(out / "warp-account.json", json.dumps({
         "device_id": resp.get("id"),
         "device_token": resp.get("token"),
         "account_id": acct.get("id"),
@@ -305,7 +341,7 @@ def write_outputs(resp, priv, pub):
         "",
         "# Cloudflare WARP 需要 Reserved/client-id；请使用支持该字段的客户端。",
     ]
-    (out / "warp-wireguard.conf").write_text("\n".join(lines) + "\n")
+    _write_private(out / "warp-wireguard.conf", "\n".join(lines) + "\n")
 
     surge = [
         "[Proxy]",
@@ -323,7 +359,7 @@ def write_outputs(resp, priv, pub):
         f"peer = (public-key = {peer_pub}, allowed-ips = \"0.0.0.0/0, ::/0\", "
         f"endpoint = {endpoint}, client-id = {reserved_slash})",
     ]
-    (out / "warp-surge.txt").write_text("\n".join(surge) + "\n")
+    _write_private(out / "warp-surge.txt", "\n".join(surge) + "\n")
 
     host, port = endpoint.rsplit(":", 1)
     singbox = {
@@ -337,8 +373,8 @@ def write_outputs(resp, priv, pub):
         "reserved": reserved,
         "mtu": 1280,
     }
-    (out / "warp-singbox.json").write_text(
-        json.dumps(singbox, indent=2, ensure_ascii=False) + "\n")
+    _write_private(out / "warp-singbox.json",
+                   json.dumps(singbox, indent=2, ensure_ascii=False) + "\n")
 
     generate_wireguard_qr(out)
 

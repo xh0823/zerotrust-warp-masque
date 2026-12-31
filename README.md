@@ -69,6 +69,7 @@ HTTP2: 团队边缘建议开（UDP 被墙时 TCP 443 可用）；免费节点两
 
 - 脚本只报告实际运行环境，不伪造 iOS/PC 型号、硬件序列号或 FCM Token。
 - `install_id` 在 `out/install_id` 中本地持久化；删除该文件会生成新的安装标识。
-- WireGuard/MASQUE 导出要求服务端明确返回对应 `tunnel_type`、`key_type`、Peer 公钥和 Endpoint。缺字段时停止导出，不再填入猜测的默认 Peer/Endpoint。
+- WireGuard 使用 `v0a2158` 注册端点；该旧接口不保证在响应中回显顶层 `tunnel_type` / `key_type`，因此以服务端实际分配的隧道地址、Peer 公钥和 Endpoint 验证配置完整性。缺少这些关键字段时停止导出，不填入猜测的默认 Peer/Endpoint。
+- MASQUE 切换仍要求 PATCH 成功并返回可用的 MASQUE Peer / Endpoint；不同 API 版本的响应字段可能不同，不能仅凭注册成功提示推断隧道已可用。
 - 调试文件只记录字段结构，不记录设备 Token、私钥或完整 Peer 配置。
 - 这些改动只改善元数据真实性、诊断和 fail-closed 行为；不代表旧版 API 已升级为新版官方注册协议，也不能保证第三方客户端兼容。

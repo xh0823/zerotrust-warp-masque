@@ -185,11 +185,19 @@ def save_debug(resp):
         pass
 
 
+def _write_private(path, content):
+    path.write_text(content)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
 def build_and_save(resp, priv_b64, access_token):
     if not isinstance(resp, dict):
         raise ValueError("MASQUE 注册响应不是 JSON 对象，拒绝导出")
-    if resp.get("tunnel_type") != "masque" or resp.get("key_type") != "secp256r1":
-        raise ValueError("服务器没有明确确认 MASQUE / secp256r1，拒绝导出")
+    # PATCH /reg/{id} 成功并返回 MASQUE 专用配置时，旧 API 不一定回显
+    # tunnel_type/key_type；以 peer 公钥、endpoint 和隧道地址作实际校验。
     peers = ((resp.get("config") or {}).get("peers") or [])
     if not peers or not isinstance(peers[0], dict):
         raise ValueError("服务器没有返回 MASQUE peer，拒绝导出")
@@ -218,8 +226,8 @@ def build_and_save(resp, priv_b64, access_token):
         "ipv6": v6,
     }
     OUT_DIR.mkdir(exist_ok=True)
-    (OUT_DIR / "warp-masque.json").write_text(
-        json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    _write_private(OUT_DIR / "warp-masque.json",
+                   json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
 
     sni = SNI_TEAM if is_team else SNI_FREE
     # Shadowrocket 的 MASQUE 分享格式。二维码内含私钥和 access token 等敏感
@@ -228,7 +236,7 @@ def build_and_save(resp, priv_b64, access_token):
     node_cfg = dict(cfg, sni=sni)
     NODES_DIR.mkdir(exist_ok=True)
     node_json = NODES_DIR / f"{node_name}.json"
-    node_json.write_text(json.dumps(node_cfg, indent=2, ensure_ascii=False) + "\n")
+    _write_private(node_json, json.dumps(node_cfg, indent=2, ensure_ascii=False) + "\n")
     link = "masque://{}:443?{}#{}".format(
         cfg["endpoint_v4"],
         urlencode({
@@ -246,7 +254,7 @@ def build_and_save(resp, priv_b64, access_token):
         node_name,
     )
     link_file = NODES_DIR / f"{node_name}.txt"
-    link_file.write_text(link + "\n")
+    _write_private(link_file, link + "\n")
     try:
         import qrcode
     except ImportError:
@@ -257,6 +265,10 @@ def build_and_save(resp, priv_b64, access_token):
     qr.add_data(link)
     qr.make(fit=True)
     qr.make_image(fill_color="black", back_color="white").save(qr_file)
+    try:
+        qr_file.chmod(0o600)
+    except OSError:
+        pass
     print(f"""
 MASQUE 节点已导出到 {OUT_DIR / 'warp-masque.json'} ✔
 Shadowrocket 导入二维码: {qr_file} ✔
