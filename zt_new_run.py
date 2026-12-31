@@ -29,7 +29,7 @@ def main():
     _, html1 = a.submit_email(email)
     save_debug("debug_email_step2.html", html1)
     if not a.parse_code_form(html1):
-        print("CODE_FORM_MISSING: 发码页解析失败，见 out/debug_email_step2.diagnostic.txt",
+        print("CODE_FORM_MISSING: 发码页解析失败，见 out/debug_email_step2.html",
               flush=True)
         sys.exit(1)
     print("EMAIL_SUBMITTED: 验证码已发往邮箱", flush=True)
@@ -49,7 +49,7 @@ def main():
     final_url, final_html = a.submit_code(code)
     jwt = find_token(a, final_url, final_html)
     if not jwt:
-        print("TOKEN_NOT_FOUND: 验证码错误/过期，原始页面未保存以保护登录会话",
+        print("TOKEN_NOT_FOUND: 验证码错误/过期，见 out/debug_warp_page.html",
               flush=True)
         sys.exit(1)
     print("TOKEN_OK", flush=True)

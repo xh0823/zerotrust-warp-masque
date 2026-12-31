@@ -37,6 +37,7 @@ import base64
 import datetime
 import json
 import random
+import platform
 import subprocess
 import sys
 import urllib.error
@@ -45,7 +46,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from zerotrust2wg import validate_team_or_cleanup  # noqa: E402  (--new 模式复用 team 校验)
+from zerotrust2wg import (validate_team_or_cleanup, gen_keypair, device_metadata)  # noqa: E402)
 
 API = "https://api.cloudflareclient.com/v0a4471"
 HEADERS = {
@@ -98,20 +99,16 @@ def api(method, path, token=None, body=None):
 
 def register_device(jwt=None):
     """注册新设备（先按 WireGuard 注册，拿到 device id/token，再 PATCH 成 masque）。"""
+    # 先生成真实 X25519 公钥完成初始注册；随后再由真实 P-256 密钥切换 MASQUE。
+    _wg_priv, wg_pub = gen_keypair()
     body = {
-        # 随机 32 字节伪装 X25519 公钥，注册后马上会被 PATCH 覆盖
-        "key": base64.b64encode(random.randbytes(32)).decode(),
-        "install_id": "",  # usque 的注册请求 install_id 留空
+        "key": wg_pub,
+        **device_metadata(),
         "fcm_token": "",
         "tos": datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%S.000Z"),
-        "model": "PC",
-        "serial_number": "".join(random.choices(
-            "0123456789abcdef", k=16)),
-        "os_version": "",
         "key_type": "curve25519",
         "tunnel_type": "wireguard",
-        "locale": "zh_CN",
     }
     headers = {}
     if jwt:
@@ -161,34 +158,57 @@ def pick_addresses(resp):
 
 
 def save_debug(resp):
-    """Save a redacted response summary, never a reusable device token."""
+    """只保存结构诊断，不把设备 token、密钥或完整 peer 数据写入日志。"""
     OUT_DIR.mkdir(exist_ok=True)
-
-    def redact(value, key=""):
-        if any(word in key.lower() for word in ("token", "secret", "private")):
-            return "<redacted>" if value not in (None, "") else value
-        if isinstance(value, dict):
-            return {k: redact(v, str(k)) for k, v in value.items()}
-        if isinstance(value, list):
-            return [redact(v, key) for v in value]
-        return value
-
-    (OUT_DIR / "debug_masque_resp.json").write_text(
-        json.dumps(redact(resp), indent=2, ensure_ascii=False) + "\n")
+    config = resp.get("config") if isinstance(resp, dict) else None
+    account = resp.get("account") if isinstance(resp, dict) else None
+    summary = {
+        "top_level_fields": sorted(resp.keys()) if isinstance(resp, dict) else [],
+        "config_fields": sorted(config.keys()) if isinstance(config, dict) else [],
+        "interface_fields": sorted((config.get("interface") or {}).keys())
+            if isinstance(config, dict) and isinstance(config.get("interface"), dict) else [],
+        "peer_count": len(config.get("peers") or [])
+            if isinstance(config, dict) and isinstance(config.get("peers"), list) else 0,
+        "peer_fields": sorted(config["peers"][0].keys())
+            if isinstance(config, dict) and config.get("peers") and isinstance(config["peers"][0], dict) else [],
+        "account_type": account.get("account_type") if isinstance(account, dict) else None,
+        "key_type": resp.get("key_type") if isinstance(resp, dict) else None,
+        "tunnel_type": resp.get("tunnel_type") if isinstance(resp, dict) else None,
+        "has_device_id": bool(resp.get("id")) if isinstance(resp, dict) else False,
+        "has_device_token": bool(resp.get("token")) if isinstance(resp, dict) else False,
+    }
+    path = OUT_DIR / "debug_masque_resp.json"
+    path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
 
 
 def build_and_save(resp, priv_b64, access_token):
+    if not isinstance(resp, dict):
+        raise ValueError("MASQUE 注册响应不是 JSON 对象，拒绝导出")
+    if resp.get("tunnel_type") != "masque" or resp.get("key_type") != "secp256r1":
+        raise ValueError("服务器没有明确确认 MASQUE / secp256r1，拒绝导出")
     peers = ((resp.get("config") or {}).get("peers") or [])
-    peer = peers[0] if peers else {}
+    if not peers or not isinstance(peers[0], dict):
+        raise ValueError("服务器没有返回 MASQUE peer，拒绝导出")
+    peer = peers[0]
     ep = peer.get("endpoint") or {}
     v4, v6 = pick_addresses(resp)
-    acct = resp.get("account", {})
+    endpoint_v4 = host_only(ep.get("v4"))
+    endpoint_v6 = host_only(ep.get("v6"))
+    if not endpoint_v4 or not peer.get("public_key") or not v4:
+        raise ValueError("MASQUE 响应缺少 endpoint_v4、peer public_key 或隧道 IPv4，拒绝导出")
+    acct = resp.get("account") or {}
+    if not isinstance(acct, dict):
+        raise ValueError("MASQUE account 字段格式异常")
     is_team = "team" in (acct.get("account_type") or "").lower()
 
     cfg = {
         "private_key": priv_b64,
-        "endpoint_v4": host_only(ep.get("v4")) or DEFAULT_EP_V4,
-        "endpoint_v6": host_only(ep.get("v6")) or DEFAULT_EP_V6,
+        "endpoint_v4": endpoint_v4,
+        "endpoint_v6": endpoint_v6,
         "endpoint_h2_v4": EP_H2_V4,
         "endpoint_h2_v6": "",
         "endpoint_pub_key": peer.get("public_key", ""),

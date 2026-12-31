@@ -63,3 +63,12 @@ HTTP2: 团队边缘建议开（UDP 被墙时 TCP 443 可用）；免费节点两
 
 - MASQUE 接入基于开源客户端 [usque](https://github.com/Diniboy1123/usque)（其 RESEARCH.md 提供了协议逆向细节）
 - 仅供学习与个人合法网络接入使用；请遵守 Cloudflare 服务条款及当地法律。
+
+
+## 注册与导出校验说明（本地加固版）
+
+- 脚本只报告实际运行环境，不伪造 iOS/PC 型号、硬件序列号或 FCM Token。
+- `install_id` 在 `out/install_id` 中本地持久化；删除该文件会生成新的安装标识。
+- WireGuard/MASQUE 导出要求服务端明确返回对应 `tunnel_type`、`key_type`、Peer 公钥和 Endpoint。缺字段时停止导出，不再填入猜测的默认 Peer/Endpoint。
+- 调试文件只记录字段结构，不记录设备 Token、私钥或完整 Peer 配置。
+- 这些改动只改善元数据真实性、诊断和 fail-closed 行为；不代表旧版 API 已升级为新版官方注册协议，也不能保证第三方客户端兼容。

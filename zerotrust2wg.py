@@ -21,6 +21,8 @@ import datetime
 import json
 import random
 import string
+import platform
+import uuid
 import subprocess
 import sys
 import time
@@ -30,8 +32,6 @@ from pathlib import Path
 
 API = "https://api.cloudflareclient.com/v0a2158/reg"
 DNS = "162.159.36.1, 2606:4700:4700::1111"
-PEER_FALLBACK = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-ENDPOINT_FALLBACK = "engage.cloudflareclient.com:2408"
 HEADERS_BASE = {
     "User-Agent": "okhttp/3.12.1",
     "CF-Client-Version": "a-6.10-2158",
@@ -73,20 +73,48 @@ def api_request(method, path, headers, body=None):
         return json.load(r)
 
 
+def get_install_id():
+    """为本机安装生成并持久化一个随机 install_id；不冒充硬件序列号。"""
+    out = Path(__file__).resolve().parent / "out"
+    out.mkdir(exist_ok=True)
+    path = out / "install_id"
+    if path.exists():
+        value = path.read_text().strip()
+        if value:
+            return value
+    value = str(uuid.uuid4())
+    path.write_text(value + "\n")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    return value
+
+
+def device_metadata():
+    """只报告脚本实际运行环境，不伪造 iOS/PC 型号或硬件序列号。"""
+    system = platform.system()
+    release = platform.release()
+    model = "Linux (WSL)" if system == "Linux" and "microsoft" in release.lower() else system
+    host = platform.node().strip() or "linux-device"
+    name = ("WSL-" + host) if model == "Linux (WSL)" else (system + "-" + host)
+    return {
+        "install_id": get_install_id(),
+        "name": name[:64],
+        "model": model,
+        "os_version": release,
+        "locale": "zh_CN",
+    }
+
+
 def register(pub_key, token):
-    """注册设备；Team Token 通过 Cf-Access-Jwt-Assertion 头生效。"""
-    install_id = "".join(random.choices(string.ascii_letters + string.digits, k=22))
-    fcm_token = f"{install_id}:APA91b" + "".join(
-        random.choices(string.ascii_letters + string.digits, k=134))
+    """注册设备；不生成伪造的 FCM Token 或硬件序列号。"""
     body = {
         "key": pub_key,
-        "install_id": install_id,
-        "fcm_token": fcm_token,
+        **device_metadata(),
+        "fcm_token": "",
         "tos": datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%S.000Z"),
-        "model": "PC",
-        "serial_number": install_id,
-        "locale": "zh_CN",
     }
     headers = dict(HEADERS_BASE)
     if token:
@@ -95,7 +123,34 @@ def register(pub_key, token):
     last_err = None
     for attempt in range(3):  # 偶发 1015 限流时重试
         try:
-            return api_request("POST", "/reg", headers, body)
+            created = api_request("POST", "/reg", headers, body)
+            if not isinstance(created, dict):
+                raise ValueError("注册 POST 响应不是 JSON 对象")
+            device_id, device_token = created.get("id"), created.get("token")
+            if not device_id or not device_token:
+                raise ValueError("注册 POST 响应缺少设备 ID 或设备 Token")
+            # 部分旧接口 POST 与 GET 返回字段不一致：读取设备详情，非空字段优先，
+            # GET 的空值不覆盖 POST 的有效字段。此操作不伪造协议类型。
+            try:
+                current = api_request("GET", f"/reg/{device_id}", {
+                    **HEADERS_BASE, "Authorization": f"Bearer {device_token}"})
+                if not isinstance(current, dict):
+                    raise ValueError("注册 GET 响应不是 JSON 对象")
+                def merge_nonempty(primary, secondary):
+                    result = dict(primary)
+                    for key, value in secondary.items():
+                        if isinstance(value, dict) and isinstance(result.get(key), dict):
+                            result[key] = merge_nonempty(result[key], value)
+                        elif value not in (None, "", [], {}):
+                            result[key] = value
+                    return result
+                merged = merge_nonempty(created, current)
+                merged.setdefault("id", device_id)
+                merged.setdefault("token", device_token)
+                return merged
+            except (urllib.error.URLError, urllib.error.HTTPError, ValueError) as e:
+                print(f"  [诊断] 注册成功，但读取设备详情失败：{type(e).__name__}")
+                return created
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")
             if "1015" in detail and attempt < 2:
@@ -136,14 +191,20 @@ def pick_addresses(resp):
 
 
 def pick_peer(resp):
-    peers = ((resp.get("config") or {}).get("peers")
-             or resp.get("peers") or [])
-    for p in peers:
-        ep = p.get("endpoint") or {}
-        # v4/v6 的端口可能是占位的 :0，host 才是可用端点
-        endpoint = ep.get("host") or ENDPOINT_FALLBACK
-        return p.get("public_key") or PEER_FALLBACK, endpoint
-    return PEER_FALLBACK, ENDPOINT_FALLBACK
+    """只接受服务器实际返回的 Peer；缺字段时拒绝导出，禁止猜测。"""
+    config = resp.get("config") if isinstance(resp, dict) else None
+    peers = (config.get("peers") if isinstance(config, dict) else None) or resp.get("peers") or []
+    if not isinstance(peers, list) or not peers:
+        raise ValueError("服务器没有返回 WireGuard peers，拒绝生成不可用配置")
+    for peer in peers:
+        if not isinstance(peer, dict):
+            continue
+        ep = peer.get("endpoint") or {}
+        endpoint = ep.get("host") if isinstance(ep, dict) else None
+        public_key = peer.get("public_key")
+        if public_key and endpoint and ":" in endpoint:
+            return public_key, endpoint
+    raise ValueError("服务器返回的 WireGuard Peer 缺少 public_key 或 endpoint")
 
 
 def validate_team_or_cleanup(resp):
@@ -190,11 +251,21 @@ def generate_wireguard_qr(out):
 
 
 def write_outputs(resp, priv, pub):
-    """把注册结果写成 4 个配置文件（供 zerotrust2wg / zt_login 共用）。"""
-    acct = resp.get("account", {})
+    """只在服务器明确返回完整 WireGuard 配置时导出文件。"""
+    if not isinstance(resp, dict):
+        raise ValueError("注册响应不是 JSON 对象，拒绝导出")
+    if resp.get("tunnel_type") != "wireguard":
+        raise ValueError(f"服务器未确认 WireGuard（tunnel_type={resp.get('tunnel_type')!r}）")
+    if resp.get("key_type") != "curve25519":
+        raise ValueError(f"服务器未确认 Curve25519（key_type={resp.get('key_type')!r}）")
+    acct = resp.get("account") or {}
+    if not isinstance(acct, dict):
+        raise ValueError("注册响应 account 字段格式异常")
     acct_type = acct.get("account_type", "")
 
     v4, v6 = pick_addresses(resp)
+    if not v4:
+        raise ValueError("服务器未返回 WARP IPv4 地址，拒绝导出")
     peer_pub, endpoint = pick_peer(resp)
     cid = (resp.get("config") or {}).get("client_id")
     reserved = list(base64.b64decode(cid)) if cid else []
