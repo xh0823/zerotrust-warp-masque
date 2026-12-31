@@ -1,65 +1,92 @@
-# Zero Trust WARP 工具箱
+# Zero Trust WARP 工具箱（兼容版 / 严格校验更新）
 
-把 Cloudflare Zero Trust (WARP Teams) 一键提取为 **WireGuard** 或 **MASQUE** 节点，
-并在本地以 SOCKS5 形式托管隧道。MASQUE 导出会同时生成可由 Shadowrocket 扫描导入的二维码；SOCKS5 必须在菜单中手动选择节点后启动。全程本机直连 Cloudflare 官方 API，凭据不经过任何第三方。
+本项目用于在用户自己的 Cloudflare Zero Trust 组织中，研究旧版 WARP 注册接口的兼容行为，并把服务端返回的 WireGuard / MASQUE 配置导出到本地客户端。
 
-## 功能
+> **重要：这不是 Cloudflare One Client 2026 年新版官方注册协议的完整实现。** 当前脚本仍使用历史 `api.cloudflareclient.com/v0a.../reg` 接口及旧版客户端标识。Cloudflare One Client 2026.6.0 及以后版本已将编排 API SNI 迁移到 `api.devices.cloudflare.com`；新版硬件绑定注册、区域化接入及后量子握手有额外机制。Cloudflare 公开文档没有给出足以让第三方完整实现新版设备注册握手的接口规范，因此本项目不会伪造新版本号、硬编码未公开 API 或声称复刻官方新版客户端。
 
-- **OTP 登录**：本地复刻 Cloudflare Access 邮箱验证码登录，拿 Zero Trust Team Token
-- **WireGuard 注册**：注册设备并导出 WireGuard / Surge / sing-box 配置和 Shadowrocket 二维码
-- **MASQUE 注册**：注册（或切换）设备为 MASQUE 模式，导出 [usque](https://github.com/Diniboy1123/usque) 配置和 Shadowrocket `masque://` 二维码
-- **隧道托管**：usque 转本地 SOCKS5（仅绑定 127.0.0.1），UDP/HTTP/3 优先、TCP/HTTP/2 自动回退
-- **管理面板**：`./manage.sh` 一站式菜单
+如果需要真正的新版官方注册，请使用 Cloudflare One Client / Cloudflare One Agent 的官方登录流程。本项目的旧 API 模式仅作为兼容实验工具，Cloudflare 可能随时调整或停止支持。
 
-## 快速开始
+## 本次更新重点
+
+- WireGuard 与 MASQUE 注册后均重新读取设备状态；MASQUE 在 PATCH 后必须 GET 回读，确认 `tunnel_type`。
+- 移除默认 Peer 公钥、默认 Endpoint 的静默兜底。服务端缺少必要字段时停止导出，不再生成看似成功但无法连接的配置。
+- 校验隧道 IP、Endpoint、WireGuard Peer 公钥和 MASQUE 服务端公钥。
+- MASQUE 初始注册使用真实生成的 X25519 公钥，不再把任意随机 32 字节当成公钥。
+- `out/` 目录设为尽可能严格的权限；设备 Token、私钥、二维码、分享链接和调试响应以 `0600` 原子写入（平台支持时）。
+- 增加 `secure_io.py` 作为敏感文件写入工具。
+- 补齐 `cryptography` 依赖（`wg_probe.py` 本身也需要它）。
+
+## 当前 API / 协议边界
+
+| 功能 | 本项目兼容实现 | Cloudflare 文档中的新版信息 |
+|---|---|---|
+| 设备注册 | 历史 `/v0a.../reg` 接口 | 新版客户端编排 SNI 为 `api.devices.cloudflare.com` |
+| WireGuard | X25519 / UDP 2408（常见默认端口） | Zero Trust 默认网段 `162.159.193.0/24` |
+| MASQUE | 当前导出器使用 P-256 注册密钥格式 | 新版客户端正在推进混合后量子密钥交换；不同平台版本并不相同 |
+| 设备凭据 | 本地保存设备 Token 和客户端私钥 | 新版硬件绑定注册可使用设备硬件中的不可导出密钥；不能由普通导出配置复制 |
+
+不要仅通过修改 `CF-Client-Version`、API 路径或 User-Agent 来“升级”注册模式。这些字符串不等于真实协议兼容性。
+
+## 安装
 
 ```bash
 git clone https://github.com/BlizzardSaber/zerotrust-warp-masque.git
 cd zerotrust-warp-masque
-
-./manage.sh            # 打开菜单
-#  1) 提取 WireGuard 节点与二维码
-#  2) 提取 MASQUE 节点与二维码
-#  3) 选择 MASQUE 节点后，手动启动或停止本地 SOCKS5
-#  4) 查看 SOCKS5 状态与当前所用节点信息
-#  5) 查看已获取的节点及二维码位置
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install -r requirements.txt
 ```
 
-首次使用请安装二维码依赖：`python3 -m pip install -r requirements.txt`。此外需要 `openssl`（macOS/Linux 自带）和用于本地 MASQUE SOCKS5 的 [usque](https://github.com/Diniboy1123/usque/releases) 二进制。
+MASQUE 本地 SOCKS5 还需要从 [usque Releases](https://github.com/Diniboy1123/usque/releases) 获取与系统架构匹配的二进制，放在项目目录并命名为 `usque`。需要 `openssl`。
 
-## 文件说明
+## 菜单
 
-| 文件 | 作用 |
+```bash
+chmod +x manage.sh
+./manage.sh
+```
+
+- `1`：通过 Access OTP 获取 enrollment JWT，注册并导出 WireGuard
+- `2`：注册新 Zero Trust 设备并切换为 MASQUE
+- `3`：选择已导出的 MASQUE 节点并启动/停止本地 SOCKS5
+- `4`：查看 SOCKS5 状态
+- `5`：查看本地节点列表
+
+命令行也可使用：
+
+```bash
+.venv/bin/python zt_masque.py --check
+.venv/bin/python zt_masque.py --switch
+.venv/bin/python zt_masque.py --revert
+.venv/bin/python zt_masque.py --new
+```
+
+## 导出前的严格检查
+
+WireGuard 必须具备服务端 Peer 公钥、Endpoint 和隧道 IPv4。MASQUE 必须具备服务端确认的 `tunnel_type=masque`、Endpoint IPv4、公钥和隧道 IPv4。任何必需字段缺失都会中止导出。此行为是有意设计：**宁可报错，也不写入未经服务端确认的占位配置。**
+
+注册 API 的成功响应不等于隧道可用。还需要在客户端侧验证握手、出口和 DNS。`wg_probe.py` 是辅助探测，不是 Cloudflare 官方健康检查，也不能替代实际客户端验证。
+
+## 端口参考
+
+按 Cloudflare One Client 防火墙文档，Zero Trust WireGuard 常见默认端口为 UDP 2408；MASQUE 常见默认端口为 UDP 443。WireGuard 与 MASQUE 使用不同的 Zero Trust 接入网段。具体端点仍以设备实际配置和组织策略为准，不要把普通消费版 WARP 的静态 IP 当成 Zero Trust Endpoint。
+
+## 敏感数据
+
+`out/` 中的 JSON、配置、二维码、分享链接、调试响应可能含设备 Token、私钥或可复用凭据。不要提交 Git、公开上传或发给他人。调试时只分享脱敏后的错误码、协议类型和 Endpoint；不要分享私钥、设备 Token、JWT、OTP 或完整二维码。
+
+## 项目文件
+
+| 文件 | 用途 |
 |---|---|
-| `manage.sh` | 五项式管理面板（提取 WireGuard、提取 MASQUE、SOCKS5 控制、状态、节点查看） |
-| `zt_login.py` | Zero Trust OTP 登录 → Team Token → WireGuard 注册导出 |
-| `zerotrust2wg.py` | 用 Team Token 注册设备，导出 WireGuard/Surge/sing-box 配置 |
-| `zt_masque.py` | 设备 MASQUE 化（注册/切换/回退/查询），导出 usque 配置 |
-| `zt_new_run.py` | 非交互驱动：OTP 登录 → 注册全新设备 → MASQUE（配合 manage.sh 6） |
-| `wg_probe.py` | WireGuard 端点连通性探测 |
-| `out/`（本地生成） | 所有凭据与配置；`masque-nodes/` 含历史节点、二维码和导入链接，**已 gitignore，勿外传** |
+| `manage.sh` | 交互菜单及 SOCKS5 控制 |
+| `zt_login.py` | Access OTP 登录与 JWT 提取 |
+| `zerotrust2wg.py` | 历史 API WireGuard 注册与导出 |
+| `zt_masque.py` | 历史 API MASQUE 注册 / 切换 / 回退 / 导出 |
+| `zt_new_run.py` | 非交互 OTP 注册流程 |
+| `wg_probe.py` | WireGuard UDP 握手探测辅助工具 |
+| `secure_io.py` | 敏感文件原子写入与权限控制 |
 
-## 代理客户端接入
+## 免责声明
 
-WireGuard 的二维码为 `out/warp-wireguard-qr.png`；MASQUE 二维码为 `out/masque-nodes/*.png`。两者均可在 Shadowrocket 的扫码导入中使用。二维码和对应配置包含私钥，不能公开分享。
-
-如需把某个 MASQUE 节点在本机作为 SOCKS5 使用：在菜单 3 选择节点并确认启动；再次进入菜单 3 可停止它。菜单 4 会显示运行状态、本地 SOCKS5 地址、当前 MASQUE 节点、远端地址、SNI、隧道 IP 和出口测试结果，不会输出私钥或令牌。
-
-```
-地址 162.159.197.2   端口 443   SNI zt-masque.cloudflareclient.com
-私钥/公钥/子网IP ← out/warp-masque.json   MTU 1280   UDP转发开
-HTTP2: 团队边缘建议开（UDP 被墙时 TCP 443 可用）；免费节点两者皆可
-```
-
-或在任意客户端里直接用本地 SOCKS5：`socks5, 127.0.0.1, 1080`。
-
-## 已知网络行为（实测，2026-08）
-
-- WireGuard 端口（2408/894/500/4500/1701 → 162.159.192-195）全被丢弃
-- MASQUE 团队边缘 `162.159.197.2` 的 UDP/TCP 443 拦截**动态变化**，故 manage.sh 自动回退
-- 免费边缘 `162.159.198.2` 支持 HTTP/2 (TCP)，团队边缘 TCP 备用端口同样全通
-
-## 致谢与许可
-
-- MASQUE 接入基于开源客户端 [usque](https://github.com/Diniboy1123/usque)（其 RESEARCH.md 提供了协议逆向细节）
-- 仅供学习与个人合法网络接入使用；请遵守 Cloudflare 服务条款及当地法律。
+仅用于你有权管理的 Cloudflare Zero Trust 组织及设备。请遵守 Cloudflare 服务条款、组织策略和当地法律。历史私有接口可能变更，使用前请备份现有设备配置。

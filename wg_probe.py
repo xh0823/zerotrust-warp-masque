@@ -75,6 +75,7 @@ def build_initiation(static_priv_bytes, server_pub_b64):
 
 def probe(target, packet, timeout=4.0):
     host, port = target.rsplit(":", 1)
+    s = None
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(timeout)
@@ -91,18 +92,19 @@ def probe(target, packet, timeout=4.0):
     except OSError as e:
         return f"错误 {e}"
     finally:
-        s.close()
+        if s is not None:
+            s.close()
 
 
 def main():
     acct = json.loads(ACCOUNT.read_text())
     priv = __import__("base64").b64decode(acct["private_key"])
-    server_pub = acct.get("peer_public_key") or \
-        "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+    server_pub = acct.get("peer_public_key")
+    if not server_pub:
+        raise SystemExit("warp-account.json 缺少 peer_public_key；拒绝使用公共默认密钥探测。")
     packet = build_initiation(priv, server_pub)
 
-    targets = sys.argv[1:] or [
-        "198.18.9.147:2408",           # 系统 fake-IP (经 Surge 路由)
+    targets = sys.argv[1:] or ([acct["endpoint"]] if acct.get("endpoint") else []) + [
         "162.159.192.1:2408", "162.159.192.5:2408", "162.159.192.10:2408",
         "162.159.193.1:2408", "162.159.193.5:2408", "162.159.193.10:2408",
         "162.159.194.1:2408", "162.159.194.10:2408",
@@ -118,7 +120,7 @@ def main():
     ok = [t for t, r in results if r.startswith("OK")]
     print(f"\n可用端点: {len(ok)}/{len(targets)}")
     if ok:
-        print("建议把配置里的 endpoint 换成上面任一 OK 的地址。")
+        print("至少一个目标返回 WireGuard 握手响应；优先保留注册响应给出的 Endpoint。")
 
 
 if __name__ == "__main__":

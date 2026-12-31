@@ -6,7 +6,7 @@ Access 登录接口拿 Team Token，并在 token 尚未过期时立刻注册 WAR
 
 与第三方网页工具的区别:
   - 邮箱 / 一次性验证码只在你本机 <-> cloudflareaccess.com 之间传输
-  - 拿到 token 后 0 秒延迟注册，不用抢 60 秒时效
+  - 提取 JWT 后立即注册；过期时间以 JWT 的 exp 字段为准
   - 私钥本地生成，只在本地保存
 
 用法:
@@ -25,6 +25,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+from secure_io import ensure_private_dir, secure_write
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from zerotrust2wg import (  # noqa: E402
@@ -122,8 +124,8 @@ def jwt_payload(tok):
 
 def find_token(a, final_url, final_html):
     """从 cookie / 页面 / URL 里找出带 warp 声明的 enrollment JWT。"""
-    OUT_DIR.mkdir(exist_ok=True)
-    (OUT_DIR / "debug_warp_page.html").write_text(final_html)
+    ensure_private_dir(OUT_DIR)
+    secure_write(OUT_DIR / "debug_warp_page.html", final_html)
 
     cands = {c.value for c in a.jar}
     cands |= set(JWT_RE.findall(final_html))
@@ -145,8 +147,8 @@ def find_token(a, final_url, final_html):
 
 
 def save_debug(name, text):
-    OUT_DIR.mkdir(exist_ok=True)
-    (OUT_DIR / name).write_text(text)
+    ensure_private_dir(OUT_DIR)
+    secure_write(OUT_DIR / name, text)
 
 
 def main():
@@ -199,7 +201,7 @@ def main():
     print(f"      Token OK（邮箱 {p.get('email')}，"
           f"有效期至 {datetime.datetime.fromtimestamp(p['exp'])}）")
 
-    print("[5/5] 立刻注册设备并导出配置 ...")
+    print("[5/5] 立刻注册设备并导出配置（历史 v0a2158 兼容接口；非新版官方注册协议）...")
     priv, pub = gen_keypair()
     resp = register(pub, token)
     validate_team_or_cleanup(resp)

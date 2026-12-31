@@ -20,6 +20,8 @@ from zerotrust2wg import validate_team_or_cleanup  # noqa: E402
 
 
 def main():
+    if len(sys.argv) != 4:
+        raise SystemExit("用法: python3 zt_new_run.py <组织名> <邮箱> <验证码文件>")
     org, email, code_file = sys.argv[1], sys.argv[2], Path(sys.argv[3])
 
     a = AccessLogin(org)
@@ -40,6 +42,10 @@ def main():
     while time.time() < deadline:
         if code_file.exists() and code_file.read_text().strip():
             code = code_file.read_text().strip()
+            try:
+                code_file.unlink()
+            except OSError:
+                pass
             break
         time.sleep(1)
     if not code:
